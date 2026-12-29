@@ -1,0 +1,131 @@
+# Pushing a tag vX.Y.Z builds version X.Y.Z, signs it with the Certum certificate
+# (.github/codesign/README.md) and attaches the MSIs to a draft GitHub release.
+# Starting it by hand only builds unsigned MSIs, to check that the build works.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      # v6 or newer: older versions can't check out a SHA-256 repository.
+      - uses: actions/checkout@v6
+
+      - name: Version
+        id: v
+        run: |
+          $v = '0.0.0'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $v = $env:GITHUB_REF_NAME -replace '^v', ''
+            if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Tags must look like v1.2.3 (got $env:GITHUB_REF_NAME)" }
+          }
+          "version=$v" | Out-File $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - name: Compiler
+        env:
+          URL: https://github.com/mstorsjo/llvm-mingw/releases/download/20250417/llvm-mingw-20250417-ucrt-x86_64.zip
+          SHA256: 3EBA4DA7AF9E0AD3B736C9AC09F772D4D927DA59BFB4E3688003EC21B3ED83FE
+        run: |
+          $zip = "$env:RUNNER_TEMP\llvm-mingw.zip"
+          curl.exe -sSfL --retry 3 -o $zip $env:URL
+          if ($LASTEXITCODE) { throw 'Downloading the compiler failed' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:SHA256) { throw 'The compiler download has the wrong checksum' }
+          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { throw 'Unpacking the compiler failed' }
+
+      - name: Build
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: .\build.ps1 -Version $env:V -Clang "$env:RUNNER_TEMP\llvm-mingw-20250417-ucrt-x86_64\bin\clang++.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned
+          path: out
+          if-no-files-found: error
+
+  # After the build, so the compiler never runs while the signing session is open.
+  codesign:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    environment: codesign
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      V: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: unsigned
+          path: out
+
+      - name: SimplySign Desktop
+        run: ./.github/codesign/Install-SimplySign.ps1
+
+      - name: Log in
+        env:
+          CODESIGN_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CODESIGN_OTPAUTH: ${{ secrets.CERTUM_OTPAUTH }}
+          CODESIGN_THUMBPRINT_EXPECTED: ${{ vars.CERTUM_THUMBPRINT }}
+        run: ./.github/codesign/Connect-SimplySign.ps1
+
+      - name: Sign the program and the DLL
+        run: ./.github/codesign/Sign-Files.ps1 -Root out -Path '*/HijriCalendar.exe', '*/HijriCalendar.*.dll' -Description 'Hijri Calendar' -DescriptionUrl "https://github.com/$env:GITHUB_REPOSITORY"
+
+      - name: Create the MSIs again with the signed files
+        shell: powershell
+        run: .\build.ps1 -Step Package -Version $env:V
+
+      - name: Sign the MSIs
+        run: ./.github/codesign/Sign-Files.ps1 -Root out -Path '*.msi' -Description 'Hijri Calendar' -DescriptionUrl "https://github.com/$env:GITHUB_REPOSITORY"
+
+      - name: Log out
+        if: always()
+        run: ./.github/codesign/Disconnect-SimplySign.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed
+          path: out/*.msi
+          if-no-files-found: error
+
+  release:
+    needs: [build, codesign]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: signed
+          path: out
+
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/*.msi --repo "$GITHUB_REPOSITORY" \
+            --title "Hijri Calendar $V" --generate-notes --verify-tag --draft
